@@ -35,8 +35,8 @@ async function postToAppsScript(payload: Record<string, unknown>): Promise<{ ok:
     body: JSON.stringify({
       ...payload,
       secret,
-      spreadsheetId: process.env.GOOGLE_SHEETS_SPREADSHEET_ID || '1moQmyw4jJfhF6wT78o_Vc08-PhuUt4p5H8zS7tEm0No',
-      tabName: process.env.GOOGLE_SHEETS_TAB_NAME || 'Registrations',
+      spreadsheetId: (process.env.GOOGLE_SHEETS_SPREADSHEET_ID || '').trim(),
+      tabName: (process.env.GOOGLE_SHEETS_TAB_NAME || 'Registrations').trim(),
     }),
   });
 

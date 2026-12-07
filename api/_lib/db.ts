@@ -47,16 +47,14 @@ function resetPoolIfEnvChanged(): void {
   lastPoolSignature = sig;
 }
 
-function getMysqlConnectionConfig(includeDatabase: boolean) {
+function getBaseConnectionConfig(includeDatabase: boolean) {
   const useSsl = process.env.MYSQL_SSL === 'true' || process.env.MYSQL_SSL === '1';
   const ssl = useSsl ? { rejectUnauthorized: false } : undefined;
 
   if (process.env.DATABASE_URL) {
     return {
       uri: process.env.DATABASE_URL,
-      waitForConnections: true,
-      connectionLimit: 10,
-      queueLimit: 0,
+      connectTimeout: 10000,
       ssl,
     };
   }
@@ -67,10 +65,21 @@ function getMysqlConnectionConfig(includeDatabase: boolean) {
     user: process.env.MYSQL_USER,
     password: process.env.MYSQL_PASSWORD || '',
     ...(includeDatabase ? { database: process.env.MYSQL_DATABASE } : {}),
-    waitForConnections: true,
-    connectionLimit: 10,
-    queueLimit: 0,
+    connectTimeout: 10000,
     ssl,
+  };
+}
+
+function getPoolConfig() {
+  const isServerless = process.env.VERCEL === '1';
+  return {
+    ...getBaseConnectionConfig(true),
+    waitForConnections: true,
+    connectionLimit: isServerless ? 3 : 10,
+    maxIdle: isServerless ? 2 : 5,
+    idleTimeout: 30000,
+    queueLimit: 20,
+    enableKeepAlive: true,
   };
 }
 
@@ -82,7 +91,7 @@ export function getPool(): Pool {
   resetPoolIfEnvChanged();
   if (pool) return pool;
 
-  pool = mysql.createPool(getMysqlConnectionConfig(true));
+  pool = mysql.createPool(getPoolConfig());
   return pool;
 }
 
@@ -262,7 +271,7 @@ async function ensureDatabaseExistsIfConfigured(): Promise<void> {
 
   let bootstrapConn;
   try {
-    bootstrapConn = await mysql.createConnection(getMysqlConnectionConfig(false));
+    bootstrapConn = await mysql.createConnection(getBaseConnectionConfig(false));
     await bootstrapConn.query(
       `CREATE DATABASE IF NOT EXISTS \`${dbName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
     );

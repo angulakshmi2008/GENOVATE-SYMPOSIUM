@@ -1,11 +1,14 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import {
+  checkRateLimit,
+  getClientIp,
   isAdminConfigured,
   isAuthSecretConfigured,
   setSessionCookie,
   signSessionToken,
   verifyAdminCredentials,
+  verifySameOriginRequest,
 } from '../_lib/auth.js';
 
 const loginSchema = z.object({
@@ -14,8 +17,20 @@ const loginSchema = z.object({
 });
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  if (!verifySameOriginRequest(req)) {
+    return res.status(403).json({ error: 'Cross-origin request rejected.' });
+  }
+
+  const clientIp = getClientIp(req);
+  if (!checkRateLimit(`admin-login:${clientIp}`, 10, 15 * 60 * 1000)) {
+    return res.status(429).json({
+      error: 'Too many organizer login attempts. Please wait 15 minutes and try again.',
+    });
   }
 
   if (!isAdminConfigured() || !isAuthSecretConfigured()) {

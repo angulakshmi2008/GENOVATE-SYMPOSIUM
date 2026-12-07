@@ -3,7 +3,11 @@ import { getSessionFromRequest } from '../_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured } from '../_lib/db.js';
 
 function escapeCsv(val: any): string {
-  const s = val === null || val === undefined ? '' : String(val);
+  let s = val === null || val === undefined ? '' : String(val);
+  // Neutralize spreadsheet formula injection while allowing plain numeric negatives
+  if (/^[=+@\t\r]/.test(s) || (/^-/.test(s) && !/^-\d+(\.\d+)?$/.test(s))) {
+    s = `'${s}`;
+  }
   if (/[",\n\r]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }

@@ -79,6 +79,8 @@ function formatAuthErrorMessage(code: string): string {
       return 'Your Google authorization code expired or was already used. Please click Continue with Google to sign in again.';
     case 'REDIRECT_URI_MISMATCH':
       return 'Google OAuth redirect URI did not match the authorized callback URL configured in Google Cloud Console.';
+    case 'INVALID_STATE':
+      return 'Google Sign-In session expired or mismatched. Please click Continue with Google to try again.';
     case 'NO_ID_TOKEN':
     case 'INVALID_ID_TOKEN':
       return 'Google did not return a valid verified identity token. Please try signing in again.';
@@ -450,10 +452,10 @@ export default function RegisterPage() {
       return;
     }
 
-    if (file.size === 0 || file.size > 4 * 1024 * 1024) {
+    if (file.size === 0 || file.size > 10 * 1024 * 1024) {
       setScreenshotFile(null);
       e.target.value = '';
-      setError('Payment screenshot file size must be between 1 byte and 4 MB.');
+      setError('Payment screenshot file size must be between 1 byte and 10 MB.');
       return;
     }
 
@@ -465,17 +467,62 @@ export default function RegisterPage() {
       setError('Unable to read the selected screenshot file. Please try uploading it again.');
     };
     reader.onload = () => {
-      setReadingScreenshot(false);
-      if (typeof reader.result === 'string' && reader.result.length > 0) {
+      if (typeof reader.result !== 'string' || reader.result.length === 0) {
+        setReadingScreenshot(false);
+        setScreenshotFile(null);
+        setError('Unable to process the selected screenshot image.');
+        return;
+      }
+
+      const rawDataUrl = reader.result;
+      // Keep payloads cleanly under Vercel's 4.5 MB request body ceiling
+      if (file.size <= 2.4 * 1024 * 1024) {
+        setReadingScreenshot(false);
         setScreenshotFile({
           fileName: file.name,
           mimeType: resolvedMime as 'image/png' | 'image/jpeg' | 'image/jpg' | 'image/webp',
-          base64Data: reader.result,
+          base64Data: rawDataUrl,
         });
-      } else {
-        setScreenshotFile(null);
-        setError('Unable to process the selected screenshot image.');
+        return;
       }
+
+      const img = new Image();
+      img.onerror = () => {
+        setReadingScreenshot(false);
+        setScreenshotFile(null);
+        setError('Unable to decode the selected screenshot image.');
+      };
+      img.onload = () => {
+        try {
+          const maxDim = 1800;
+          const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('Canvas unavailable');
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const compressed = canvas.toDataURL('image/jpeg', 0.84);
+          const approxBytes = Math.ceil((compressed.split(',')[1]?.length || 0) * 0.75);
+          if (approxBytes === 0 || approxBytes > 3 * 1024 * 1024) {
+            setReadingScreenshot(false);
+            setScreenshotFile(null);
+            setError('Screenshot remains too large (> 3 MB) after compression. Please upload a smaller image.');
+            return;
+          }
+          setReadingScreenshot(false);
+          setScreenshotFile({
+            fileName: file.name.replace(/\.[^.]+$/, '') + '.jpg',
+            mimeType: 'image/jpeg',
+            base64Data: compressed,
+          });
+        } catch {
+          setReadingScreenshot(false);
+          setScreenshotFile(null);
+          setError('Screenshot exceeds 3 MB limit. Please upload a smaller image.');
+        }
+      };
+      img.src = rawDataUrl;
     };
     reader.readAsDataURL(file);
   };
@@ -1533,7 +1580,7 @@ export default function RegisterPage() {
                       {/* Payment Screenshot Upload */}
                       <div>
                         <label className="block uppercase tracking-wider text-[var(--color-text-dim)] mb-1.5">
-                          Payment Screenshot (PNG / JPG / WEBP, Max 4MB) *
+                          Payment Screenshot (PNG / JPG / WEBP) *
                         </label>
                         <label className="flex flex-col items-center justify-center p-6 rounded-2xl border border-dashed border-[var(--color-card-border)] hover:border-[var(--color-accent-lime)] bg-[var(--color-badge-bg)] cursor-pointer transition-colors">
                           {screenshotFile ? (

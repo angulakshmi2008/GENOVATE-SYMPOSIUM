@@ -21,6 +21,8 @@ function formatParticipantAuthError(code: string): string {
       return 'Authorization session expired. Please click Continue with Google again.';
     case 'REDIRECT_URI_MISMATCH':
       return 'Google OAuth redirect URI mismatch in server configuration.';
+    case 'INVALID_STATE':
+      return 'Google Sign-In session expired or mismatched. Please click Continue with Google to try again.';
     default:
       return 'Unable to verify your Google account right now. Please try again.';
   }

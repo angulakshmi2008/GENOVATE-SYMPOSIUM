@@ -99,7 +99,7 @@ export default function AdminRegistrations() {
     return () => clearTimeout(timer);
   }, [loadData]);
 
-  const handleAction = async (regId: number, action: 'APPROVED' | 'REJECTED' | 'FLAGGED') => {
+  const handleAction = async (regId: number, action: 'APPROVED' | 'REJECTED' | 'FLAGGED' | 'SYNC_SHEET') => {
     if ((action === 'REJECTED' || action === 'FLAGGED') && reasonInput.trim().length < 3) {
       setError(`Please enter a clear reason before marking as ${action}.`);
       return;
@@ -115,14 +115,18 @@ export default function AdminRegistrations() {
         body: JSON.stringify({
           registrationId: regId,
           action,
-          reason: reasonInput.trim() || undefined,
+          reason: action === 'SYNC_SHEET' ? undefined : reasonInput.trim() || undefined,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to update registration status.');
+        throw new Error(data.error || 'Failed to update registration.');
       }
-      setActionMsg(`Registration ${data.registrationRef} updated to ${data.status}.`);
+      setActionMsg(
+        action === 'SYNC_SHEET'
+          ? `Registration ${data.registrationRef} synced to Google Sheets.`
+          : `Registration ${data.registrationRef} updated to ${data.status}.`
+      );
       setSelected(null);
       setReasonInput('');
       await loadData();
@@ -419,11 +423,31 @@ export default function AdminRegistrations() {
               )}
             </div>
 
-            {/* Organizer Review Info */}
+            {/* Organizer Review Info & Audit History */}
             {selected.reviewedBy && (
               <div className="text-[11px] font-mono text-gray-400">
                 Last reviewed by <strong className="text-white">{selected.reviewedBy}</strong> at{' '}
                 {selected.reviewedAt ? new Date(selected.reviewedAt).toLocaleString('en-IN') : '-'}
+              </div>
+            )}
+
+            {selected.auditLogs && selected.auditLogs.length > 0 && (
+              <div className="space-y-2">
+                <span className="text-[10px] font-mono uppercase tracking-wider text-gray-400 block">
+                  Verification Audit Trail ({selected.auditLogs.length})
+                </span>
+                <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                  {selected.auditLogs.map((log, li) => (
+                    <div key={li} className="p-2.5 rounded-xl bg-[#141414] border border-white/5 text-[11px] font-mono flex flex-col gap-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#39ff14] font-semibold">{log.action}</span>
+                        <span className="text-gray-500">{new Date(log.createdAt).toLocaleString('en-IN')}</span>
+                      </div>
+                      <span className="text-gray-400">By: {log.adminEmail}</span>
+                      {log.reason && <span className="text-gray-300">Note: {log.reason}</span>}
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -442,7 +466,24 @@ export default function AdminRegistrations() {
             </div>
 
             {/* Action Buttons */}
-            <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-white/10">
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
+              <div>
+                {selected.sheetsSynced ? (
+                  <span className="text-[11px] font-mono text-[#39ff14]">✓ Synced to Google Sheets</span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => handleAction(selected.id, 'SYNC_SHEET')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-gray-300 text-[11px] font-mono cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Retry Sheet Sync</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-3">
               <button
                 type="button"
                 disabled={actionBusy}
@@ -474,6 +515,7 @@ export default function AdminRegistrations() {
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 <span>Approve Registration</span>
               </Button>
+              </div>
             </div>
           </div>
         </div>

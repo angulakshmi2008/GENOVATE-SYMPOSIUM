@@ -1,6 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
-import { getSessionFromRequest } from '../_lib/auth.js';
+import { getSessionFromRequest, verifySameOriginRequest } from '../_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured } from '../_lib/db.js';
 import { isGoogleSheetsConfigured } from '../_lib/sheets.js';
 import { listEventsFromDb, OFFICIAL_SYMPOSIUM_DEFAULTS } from '../_lib/events.js';
@@ -54,6 +54,10 @@ function formatTeamSizeLabel(isTeam: boolean, minMembers: number, maxMembers: nu
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  if (req.method !== 'GET' && !verifySameOriginRequest(req)) {
+    return res.status(403).json({ error: 'Cross-origin request rejected.' });
+  }
+
   const session = getSessionFromRequest(req);
   if (!session || session.role !== 'admin') {
     return res.status(401).json({ error: 'Unauthorized: Organizer admin session required.' });

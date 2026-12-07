@@ -104,7 +104,9 @@ function doPost(e) {
     }
 
     const mode = String(body.mode || '');
-    const spreadsheetId = String(body.spreadsheetId || '1moQmyw4jJfhF6wT78o_Vc08-PhuUt4p5H8zS7tEm0No').trim();
+    const spreadsheetId = String(
+      body.spreadsheetId || PropertiesService.getScriptProperties().getProperty('GENOVATE_SPREADSHEET_ID') || ''
+    ).trim();
     const tabName = String(body.tabName || 'Registrations').trim();
 
     lock.waitLock(15000);

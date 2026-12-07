@@ -2,11 +2,14 @@ import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import {
+  appendSetCookie,
+  checkRateLimit,
+  getClientIp,
   getSessionFromRequest,
   isAuthSecretConfigured,
   parseCookies,
-  setSessionCookie,
   signSessionToken,
+  verifySameOriginRequest,
 } from '../_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured } from '../_lib/db.js';
 import { listEventsFromDb } from '../_lib/events.js';
@@ -28,6 +31,7 @@ interface OtpChallengePayload {
   email: string;
   otpHash: string;
   attempts: number;
+  issuedAt: number;
   exp: number;
 }
 
@@ -115,10 +119,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Cache-Control', 'no-store');
 
   if (req.method === 'POST') {
+    if (!verifySameOriginRequest(req)) {
+      return res.status(403).json({ error: 'Cross-origin request rejected.' });
+    }
     if (!isAuthSecretConfigured()) {
       return res.status(503).json({ error: 'Server authentication secret (AUTH_SECRET) is not configured.' });
     }
 
+    const clientIp = getClientIp(req);
     const action = req.body?.action;
 
     if (action === 'requestOtp') {
@@ -136,12 +144,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
 
       const email = parsed.data.email.toLowerCase();
+      const existingChallenge = verifyOtpChallenge(parseCookies(req)[OTP_COOKIE_NAME]);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (existingChallenge?.issuedAt && nowSec - existingChallenge.issuedAt < 45) {
+        return res.status(429).json({
+          error: 'Please wait 45 seconds before requesting another verification code.',
+        });
+      }
+
+      if (!checkRateLimit(`otp-req:${clientIp}:${email}`, 5, 15 * 60 * 1000)) {
+        return res.status(429).json({
+          error: 'Too many verification code requests. Please wait 15 minutes before retrying.',
+        });
+      }
+
       const otpCode = String(crypto.randomInt(100000, 1000000));
       const challenge: OtpChallengePayload = {
         email,
         otpHash: hashOtp(email, otpCode),
         attempts: 0,
-        exp: Math.floor(Date.now() / 1000) + 600,
+        issuedAt: nowSec,
+        exp: nowSec + 600,
       };
 
       try {
@@ -151,7 +174,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(502).json({ error: 'Unable to send verification code email right now.' });
       }
 
-      res.setHeader('Set-Cookie', buildCookieHeader(OTP_COOKIE_NAME, signOtpChallenge(challenge), 600));
+      appendSetCookie(res, buildCookieHeader(OTP_COOKIE_NAME, signOtpChallenge(challenge), 600));
       return res.status(200).json({
         ok: true,
         message: 'A 6-digit verification code has been sent to your email address.',
@@ -159,6 +182,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     if (action === 'verifyOtp') {
+      if (!checkRateLimit(`otp-verify:${clientIp}`, 10, 15 * 60 * 1000)) {
+        return res.status(429).json({
+          error: 'Too many verification attempts. Please try again later.',
+        });
+      }
+
       const parsed = verifyOtpSchema.safeParse(req.body);
       if (!parsed.success) {
         return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Valid email and 6-digit code are required.' });

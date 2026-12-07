@@ -1,16 +1,43 @@
+import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { OAuth2Client } from 'google-auth-library';
 import { z } from 'zod';
 import { getInitializedPool, isDatabaseConfigured } from '../_lib/db.js';
 import {
+  appendSetCookie,
   getGoogleClientId,
   getGoogleClientSecret,
   isAuthSecretConfigured,
   isGoogleOAuthConfigured,
+  parseCookies,
   setSessionCookie,
+  signHmacToken,
   signSessionToken,
   verifyGoogleCredential,
+  verifyHmacToken,
+  verifySameOriginRequest,
 } from '../_lib/auth.js';
+
+const OAUTH_STATE_COOKIE = 'genovate_oauth_state';
+
+interface OAuthStatePayload {
+  nonce: string;
+  next: 'participant' | 'register';
+  exp: number;
+}
+
+function buildCookieString(name: string, value: string, maxAgeSeconds: number): string {
+  const isProd = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (isProd) parts.push('Secure');
+  return parts.join('; ');
+}
 
 const bodySchema = z.object({
   credential: z.string().min(20),
@@ -43,7 +70,7 @@ async function completeGoogleLogin(
   res: VercelResponse
 ) {
   let uid = 0;
-  let role: 'participant' | 'admin' = 'participant';
+  const role = 'participant' as const;
   let existingRegistration = null;
 
   if (isDatabaseConfigured()) {
@@ -60,12 +87,11 @@ async function completeGoogleLogin(
       );
 
       const [userRows]: any = await pool.query(
-        'SELECT id, email, name, avatar_url, role FROM users WHERE email = ? LIMIT 1',
+        'SELECT id, email, name, avatar_url FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1',
         [profile.email]
       );
       if (userRows && userRows.length > 0) {
         uid = Number(userRows[0].id);
-        role = userRows[0].role;
       }
 
       const [regRows]: any = await pool.query(
@@ -73,7 +99,8 @@ async function completeGoogleLogin(
                 r.college_name, r.internal_reg_no, r.total_amount, r.utr_normalized, r.status,
                 r.status_reason, r.created_at
          FROM registrations r
-         WHERE r.google_email = ?
+         WHERE LOWER(r.google_email) = LOWER(?)
+         ORDER BY r.created_at DESC
          LIMIT 1`,
         [profile.email]
       );
@@ -128,10 +155,17 @@ async function completeGoogleLogin(
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  res.setHeader('Cache-Control', 'no-store');
+
+  const rawStateParam = typeof req.query.state === 'string' ? req.query.state : '';
+  const verifiedState = verifyHmacToken<OAuthStatePayload>(
+    parseCookies(req)[OAUTH_STATE_COOKIE]
+  );
   const isParticipantFlow =
-    req.query.next === '/participant' || req.query.state === 'participant';
+    req.query.next === '/participant' ||
+    rawStateParam === 'participant' ||
+    (verifiedState?.next === 'participant');
   const errorBasePath = isParticipantFlow ? '/participant-login' : '/register';
-  const successPath = isParticipantFlow ? '/participant' : '/register?step=events';
 
   if (!isGoogleOAuthConfigured()) {
     if (req.method === 'GET') {
@@ -172,17 +206,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const oauthError = typeof req.query.error === 'string' ? req.query.error : null;
 
     if (oauthError) {
+      appendSetCookie(res, buildCookieString(OAUTH_STATE_COOKIE, '', 0));
       return res.redirect(302, `${errorBasePath}?authError=${encodeURIComponent(oauthError)}`);
     }
 
     if (!code) {
+      const nonce = crypto.randomBytes(16).toString('base64url');
+      const flow: 'participant' | 'register' = req.query.next === '/participant' ? 'participant' : 'register';
+      const stateToken = signHmacToken({
+        nonce,
+        next: flow,
+        exp: Math.floor(Date.now() / 1000) + 600,
+      } satisfies OAuthStatePayload);
+      appendSetCookie(res, buildCookieString(OAUTH_STATE_COOKIE, stateToken, 600));
+
       const authUrl = oauthClient.generateAuthUrl({
         access_type: 'online',
         scope: ['openid', 'email', 'profile'],
         prompt: 'select_account',
-        state: isParticipantFlow ? 'participant' : 'register',
+        state: nonce,
       });
       return res.redirect(302, authUrl);
+    }
+
+    // Verify CSRF state nonce bound to HttpOnly cookie
+    appendSetCookie(res, buildCookieString(OAUTH_STATE_COOKIE, '', 0));
+    if (
+      !verifiedState ||
+      !verifiedState.exp ||
+      verifiedState.exp < Math.floor(Date.now() / 1000) ||
+      !rawStateParam
+    ) {
+      return res.redirect(302, `${errorBasePath}?authError=INVALID_STATE`);
+    }
+    const a = Buffer.from(rawStateParam, 'utf8');
+    const b = Buffer.from(verifiedState.nonce, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.redirect(302, `${errorBasePath}?authError=INVALID_STATE`);
     }
 
     let stage: 'token_exchange' | 'id_token_verify' | 'session_issue' = 'token_exchange';
@@ -198,7 +258,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       stage = 'session_issue';
       await completeGoogleLogin(profile, res);
-      return res.redirect(302, successPath);
+      return res.redirect(302, verifiedState.next === 'participant' ? '/participant' : '/register?step=events');
     } catch (err: any) {
       const oauthErrCode = String(err?.response?.data?.error || err?.cause?.message || '').toLowerCase();
       const oauthErrDesc = String(err?.response?.data?.error_description || err?.message || 'Unknown error');
@@ -225,6 +285,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   // Google Identity Services ID Token Flow (POST /api/auth/google)
   if (req.method === 'POST') {
+    if (!verifySameOriginRequest(req)) {
+      return res.status(403).json({ error: 'Cross-origin request rejected.' });
+    }
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Valid Google credential token is required.' });
@@ -237,7 +300,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     } catch (err: any) {
       console.error('Google auth verification error:', err);
       return res.status(401).json({
-        error: err?.message || 'Unable to verify Google Sign-In credential.',
+        error: 'Unable to verify Google Sign-In credential.',
       });
     }
   }

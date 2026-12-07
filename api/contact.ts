@@ -1,5 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
+import { checkRateLimit, getClientIp, verifySameOriginRequest } from './_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured } from './_lib/db.js';
 
 const contactSchema = z.object({
@@ -12,6 +13,15 @@ const contactSchema = z.object({
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  if (!verifySameOriginRequest(req)) {
+    return res.status(403).json({ error: 'Cross-origin request rejected.' });
+  }
+
+  const clientIp = getClientIp(req);
+  if (!checkRateLimit(`contact:${clientIp}`, 10, 15 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many inquiries sent. Please try again later.' });
   }
 
   if (!isDatabaseConfigured()) {

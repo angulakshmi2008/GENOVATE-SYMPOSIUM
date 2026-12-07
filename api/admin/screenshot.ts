@@ -33,8 +33,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const row = rows[0];
-    res.setHeader('Content-Type', row.mime_type);
-    res.setHeader('Content-Disposition', `inline; filename="${row.file_name}"`);
+    const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
+    const mime = String(row.mime_type || '').toLowerCase();
+    const safeMime = allowedMimes.has(mime) ? mime : 'application/octet-stream';
+    const safeName = String(row.file_name || 'payment-proof')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 120) || 'payment-proof';
+
+    res.setHeader('Content-Type', safeMime);
+    res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
     return res.status(200).send(row.image_data);
   } catch (err) {

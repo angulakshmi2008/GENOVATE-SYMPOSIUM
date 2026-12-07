@@ -1,8 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
-import { getSessionFromRequest } from '../_lib/auth.js';
+import { getSessionFromRequest, verifySameOriginRequest } from '../_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured, withTransaction } from '../_lib/db.js';
 import { appendRegistrationToSheet, updateStatusInSheet } from '../_lib/sheets.js';
+
+class RegistrationNotFoundError extends Error {}
 
 const actionSchema = z.object({
   registrationId: z.number().int().positive(),
@@ -159,6 +161,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   if (req.method === 'POST') {
+    if (!verifySameOriginRequest(req)) {
+      return res.status(403).json({ error: 'Cross-origin request rejected.' });
+    }
     const parsed = actionSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Invalid verification action payload.' });
@@ -227,7 +232,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           error: syncRes.error,
         });
       } catch (err: any) {
-        return res.status(500).json({ error: err?.message || 'Retry sync failed.' });
+        console.error('Admin sheet retry sync error:', err);
+        return res.status(500).json({ error: 'Retry sync failed due to a server error.' });
       }
     }
 
@@ -244,7 +250,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           [registrationId]
         );
         if (!rows || rows.length === 0) {
-          throw new Error('Registration record not found.');
+          throw new RegistrationNotFoundError('Registration record not found.');
         }
 
         await conn.execute(
@@ -267,8 +273,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       return res.status(200).json({ ok: true, registrationRef: regRef, status: action });
     } catch (err: any) {
+      if (err instanceof RegistrationNotFoundError) {
+        return res.status(404).json({ error: 'Registration record not found.' });
+      }
       console.error('Admin action error:', err);
-      return res.status(500).json({ error: err?.message || 'Failed to update registration status.' });
+      return res.status(500).json({ error: 'Failed to update registration status.' });
     }
   }
 

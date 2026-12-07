@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
-import { getSessionFromRequest } from '../_lib/auth.js';
+import { getSessionFromRequest, verifySameOriginRequest } from '../_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured, withTransaction } from '../_lib/db.js';
 import { calculateAuthoritativeTotal, type ServerCatalogItem } from '../_lib/pricing.js';
 import { listEventsFromDb } from '../_lib/events.js';
@@ -48,9 +48,41 @@ function generateRef(): string {
   return `GNV27-${random}`;
 }
 
+function isValidImageSignature(buf: Buffer, mimeType: string): boolean {
+  if (buf.length < 12) return false;
+  if (mimeType === 'image/png') {
+    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  }
+  if (mimeType === 'image/jpeg' || mimeType === 'image/jpg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+function sanitizeUploadFilename(name: string): string {
+  const cleaned = pathBasename(name).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+  return cleaned || 'payment-proof.png';
+}
+
+function pathBasename(filePath: string): string {
+  const parts = filePath.split(/[/\\]/);
+  return parts[parts.length - 1] || filePath;
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  if (!verifySameOriginRequest(req)) {
+    return res.status(403).json({ error: 'Cross-origin request rejected.' });
   }
 
   if (!isDatabaseConfigured()) {
@@ -61,9 +93,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const session = getSessionFromRequest(req);
-  if (!session || !session.email) {
+  if (!session || !session.email || session.role !== 'participant') {
     return res.status(401).json({
-      error: 'Google authentication is required before submitting a registration.',
+      error: 'Participant authentication is required before submitting a registration.',
       code: 'AUTH_REQUIRED',
     });
   }
@@ -198,9 +230,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         : data.screenshot.base64Data;
       screenshotBuffer = Buffer.from(base64Body, 'base64');
 
-      if (screenshotBuffer.length === 0 || screenshotBuffer.length > 4 * 1024 * 1024) {
+      if (
+        screenshotBuffer.length === 0 ||
+        screenshotBuffer.length > 3 * 1024 * 1024 ||
+        !isValidImageSignature(screenshotBuffer, data.screenshot.mimeType)
+      ) {
         return res.status(400).json({
-          error: 'Payment screenshot must be a valid image under 4 MB.',
+          error: 'Payment screenshot must be a valid PNG, JPG, or WEBP image under 3 MB.',
           field: 'screenshot',
         });
       }
@@ -282,7 +318,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             registrationId,
             data.screenshot.mimeType,
             screenshotBuffer.length,
-            data.screenshot.fileName,
+            sanitizeUploadFilename(data.screenshot.fileName),
             screenshotBuffer,
           ]
         );

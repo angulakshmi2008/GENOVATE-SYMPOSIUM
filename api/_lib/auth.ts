@@ -110,7 +110,7 @@ export function setSessionCookie(res: VercelResponse, token: string, maxAgeSecon
     `Max-Age=${maxAgeSeconds}`,
   ];
   if (isProd) parts.push('Secure');
-  res.setHeader('Set-Cookie', parts.join('; '));
+  appendSetCookie(res, parts.join('; '));
 }
 
 export function clearSessionCookie(res: VercelResponse): void {
@@ -123,7 +123,89 @@ export function clearSessionCookie(res: VercelResponse): void {
     'Max-Age=0',
   ];
   if (isProd) parts.push('Secure');
-  res.setHeader('Set-Cookie', parts.join('; '));
+  appendSetCookie(res, parts.join('; '));
+}
+
+export function appendSetCookie(res: VercelResponse, cookieString: string): void {
+  const existing = res.getHeader('Set-Cookie');
+  if (!existing) {
+    res.setHeader('Set-Cookie', cookieString);
+  } else if (Array.isArray(existing)) {
+    res.setHeader('Set-Cookie', [...existing, cookieString]);
+  } else {
+    res.setHeader('Set-Cookie', [String(existing), cookieString]);
+  }
+}
+
+export function signHmacToken(payload: unknown): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getAuthSecret()).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyHmacToken<T>(token: string | undefined): T | null {
+  if (!token || !isAuthSecretConfigured()) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, providedSig] = parts;
+  const expectedSig = crypto.createHmac('sha256', getAuthSecret()).update(encoded).digest('base64url');
+  const a = Buffer.from(providedSig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function getClientIp(req: VercelRequest): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded || '').split(',')[0].trim();
+  return first || req.socket?.remoteAddress || 'unknown';
+}
+
+const rateBuckets = new Map<string, number[]>();
+
+export function checkRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const recent = (rateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= maxRequests) {
+    rateBuckets.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  rateBuckets.set(key, recent);
+  if (rateBuckets.size > 2000) {
+    for (const [k, list] of rateBuckets.entries()) {
+      if (list.every((ts) => now - ts >= windowMs)) rateBuckets.delete(k);
+    }
+  }
+  return true;
+}
+
+export function verifySameOriginRequest(req: VercelRequest): boolean {
+  const rawOrigin = req.headers.origin;
+  const rawReferer = req.headers.referer;
+  const rawHost = req.headers['x-forwarded-host'] || req.headers.host;
+  if (!rawHost) return true;
+  const expectedHost = (Array.isArray(rawHost) ? rawHost[0] : rawHost).split(',')[0].trim().toLowerCase();
+
+  const checkUrlHost = (raw: string | string[] | undefined): boolean | null => {
+    if (!raw) return null;
+    const str = Array.isArray(raw) ? raw[0] : raw;
+    try {
+      return new URL(str).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  };
+
+  const originOk = checkUrlHost(rawOrigin);
+  if (originOk !== null) return originOk;
+  const refererOk = checkUrlHost(rawReferer);
+  if (refererOk !== null) return refererOk;
+  return true;
 }
 
 export async function verifyGoogleCredential(idToken: string): Promise<{
