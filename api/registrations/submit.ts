@@ -1,0 +1,392 @@
+import crypto from 'node:crypto';
+import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { z } from 'zod';
+import { getSessionFromRequest } from '../_lib/auth.js';
+import { getInitializedPool, isDatabaseConfigured, withTransaction } from '../_lib/db.js';
+import { calculateAuthoritativeTotal, type ServerCatalogItem } from '../_lib/pricing.js';
+import { listEventsFromDb } from '../_lib/events.js';
+import { appendRegistrationToSheet } from '../_lib/sheets.js';
+
+const teamMemberSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().optional().or(z.literal('')),
+  phone: z.string().trim().min(7).max(20).optional().or(z.literal('')),
+});
+
+const selectedItemSchema = z.object({
+  itemId: z.string().min(2).max(64),
+  teamName: z.string().trim().max(120).optional(),
+  teamMembers: z.array(teamMemberSchema).optional(),
+});
+
+const submitSchema = z.object({
+  fullName: z.string().trim().min(2, 'Full name is required').max(120),
+  phone: z
+    .string()
+    .trim()
+    .regex(/^[0-9+\-\s()]{8,20}$/, 'Enter a valid phone number'),
+  participantType: z.enum(['internal', 'external']),
+  collegeName: z.string().trim().max(200).optional(),
+  internalRegNo: z.string().trim().max(64).optional(),
+  rulesAccepted: z.boolean().refine((val) => val === true, {
+    message: 'You must agree to the event rules and regulations.',
+  }),
+  selectedItems: z.array(selectedItemSchema).min(1, 'Select at least one event to proceed'),
+  utr: z.string().trim().max(64).optional().nullable(),
+  screenshot: z
+    .object({
+      fileName: z.string().max(200),
+      mimeType: z.enum(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']),
+      base64Data: z.string().min(16),
+    })
+    .optional()
+    .nullable(),
+});
+
+function generateRef(): string {
+  const random = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `GNV27-${random}`;
+}
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  if (!isDatabaseConfigured()) {
+    return res.status(503).json({
+      error: 'Database storage is not configured on the server. Registrations cannot be accepted until MySQL is connected.',
+      code: 'DB_NOT_CONFIGURED',
+    });
+  }
+
+  const session = getSessionFromRequest(req);
+  if (!session || !session.email) {
+    return res.status(401).json({
+      error: 'Google authentication is required before submitting a registration.',
+      code: 'AUTH_REQUIRED',
+    });
+  }
+
+  const parsed = submitSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0];
+    return res.status(400).json({
+      error: firstIssue?.message || 'Invalid registration data provided.',
+      issues: parsed.error.issues,
+    });
+  }
+
+  const data = parsed.data;
+  const isInternal = data.participantType === 'internal';
+
+  try {
+    const pool = await getInitializedPool();
+    const [settingRows]: any = await pool.query('SELECT internal_regno_regex FROM symposium_settings WHERE id = 1 LIMIT 1');
+    const regNoRegexStr = settingRows?.[0]?.internal_regno_regex || '^[A-Za-z0-9\\-\\/]{6,20}$';
+
+    // Validate Internal vs External details
+    let collegeName = 'SIMATS Engineering';
+    let internalRegNo: string | null = null;
+
+    if (isInternal) {
+      const regNo = (data.internalRegNo || '').trim().toUpperCase();
+      if (!regNo) {
+        return res.status(400).json({
+          error: 'College registration number is required for internal participants.',
+          field: 'internalRegNo',
+        });
+      }
+      const regex = new RegExp(regNoRegexStr);
+      if (!regex.test(regNo)) {
+        return res.status(400).json({
+          error: 'College registration number format does not match institutional requirements.',
+          field: 'internalRegNo',
+        });
+      }
+      internalRegNo = regNo;
+      collegeName = 'SIMATS Engineering';
+    } else {
+      const extCollege = (data.collegeName || '').trim();
+      if (extCollege.length < 3) {
+        return res.status(400).json({
+          error: 'College / institution name is required for external participants.',
+          field: 'collegeName',
+        });
+      }
+      collegeName = extCollege;
+      internalRegNo = null;
+    }
+
+    // Authoritative live event catalog & fee calculation from MySQL
+    const dbEvents = await listEventsFromDb(pool);
+    const dynamicCatalog = new Map<string, ServerCatalogItem>(
+      dbEvents.map((ev) => [
+        ev.id,
+        {
+          id: ev.id,
+          title: ev.title,
+          itemType: ev.classification,
+          fee: ev.feeAmount,
+          isTeam: ev.isTeam,
+          minTeamMembers: ev.minTeamMembers,
+          maxTeamMembers: ev.maxTeamMembers,
+          registrationEnabled: ev.registrationEnabled,
+        },
+      ])
+    );
+
+    let totalAmount = 0;
+    let items: Array<ServerCatalogItem & { appliedFee: number }> = [];
+    try {
+      const calculated = calculateAuthoritativeTotal(
+        data.selectedItems.map((i) => i.itemId),
+        isInternal,
+        dynamicCatalog
+      );
+      totalAmount = calculated.totalAmount;
+      items = calculated.items;
+    } catch (calcErr: any) {
+      return res.status(400).json({
+        error: calcErr?.message || 'One or more selected events are unavailable for registration.',
+      });
+    }
+
+    // Validate team sizes per selected team event
+    const itemPayloadMap = new Map(data.selectedItems.map((i) => [i.itemId, i]));
+    for (const item of items) {
+      const submittedItem = itemPayloadMap.get(item.id);
+      if (item.isTeam) {
+        if (!submittedItem?.teamName || submittedItem.teamName.trim().length < 2) {
+          return res.status(400).json({
+            error: `Team name is required for ${item.title}.`,
+          });
+        }
+        const additionalMembers = (submittedItem.teamMembers || []).filter((m) => m.name.trim().length > 0);
+        const totalMembers = 1 + additionalMembers.length; // Team lead + extra members
+        if (totalMembers < item.minTeamMembers || totalMembers > item.maxTeamMembers) {
+          return res.status(400).json({
+            error: `${item.title} requires ${item.minTeamMembers} to ${item.maxTeamMembers} participants (including you as team lead).`,
+          });
+        }
+      }
+    }
+
+    // Validate payment fields when payable amount > 0
+    let utrNormalized: string | null = null;
+    let screenshotBuffer: Buffer | null = null;
+
+    if (totalAmount > 0) {
+      const rawUtr = (data.utr || '').trim().toUpperCase().replace(/\s+/g, '');
+      if (!rawUtr || !/^[A-Z0-9\-_]{6,40}$/.test(rawUtr)) {
+        return res.status(400).json({
+          error: 'Enter a valid UTR / Transaction Reference (6–40 alphanumeric characters).',
+          field: 'utr',
+        });
+      }
+      utrNormalized = rawUtr;
+
+      if (!data.screenshot || !data.screenshot.base64Data) {
+        return res.status(400).json({
+          error: 'Payment screenshot upload is required.',
+          field: 'screenshot',
+        });
+      }
+
+      const base64Body = data.screenshot.base64Data.includes(',')
+        ? data.screenshot.base64Data.split(',')[1]
+        : data.screenshot.base64Data;
+      screenshotBuffer = Buffer.from(base64Body, 'base64');
+
+      if (screenshotBuffer.length === 0 || screenshotBuffer.length > 4 * 1024 * 1024) {
+        return res.status(400).json({
+          error: 'Payment screenshot must be a valid image under 4 MB.',
+          field: 'screenshot',
+        });
+      }
+    } else if (data.utr && data.utr.trim().length > 0) {
+      utrNormalized = data.utr.trim().toUpperCase().replace(/\s+/g, '');
+    }
+
+    const registrationRef = generateRef();
+
+    const saved = await withTransaction(async (conn) => {
+      // Ensure authenticated Google user record exists in MySQL
+      await conn.execute(
+        `INSERT INTO users (google_sub, email, name, avatar_url, role)
+         VALUES (?, ?, ?, ?, 'participant')
+         ON DUPLICATE KEY UPDATE
+           name = VALUES(name),
+           avatar_url = COALESCE(VALUES(avatar_url), avatar_url)`,
+        [session.sub || `oauth_${session.email}`, session.email, session.name || data.fullName, session.avatarUrl || null]
+      );
+
+      const [uRows]: any = await conn.query('SELECT id FROM users WHERE email = ? LIMIT 1', [session.email]);
+      if (!uRows || uRows.length === 0) {
+        throw new Error('Authenticated user record not found in database.');
+      }
+      const userId = uRows[0].id;
+
+      // Insert registration (status strictly PENDING)
+      const [regResult]: any = await conn.execute(
+        `INSERT INTO registrations (
+          registration_ref, user_id, full_name, google_email, phone,
+          participant_type, college_name, internal_reg_no, rules_accepted,
+          total_amount, utr_normalized, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'PENDING')`,
+        [
+          registrationRef,
+          userId,
+          data.fullName,
+          session.email,
+          data.phone,
+          data.participantType,
+          collegeName,
+          internalRegNo,
+          totalAmount,
+          utrNormalized,
+        ]
+      );
+
+      const registrationId = regResult.insertId;
+
+      // Insert selected events & team members
+      for (const item of items) {
+        const subItem = itemPayloadMap.get(item.id);
+        const [evRes]: any = await conn.execute(
+          `INSERT INTO registration_events (registration_id, item_id, item_type, item_title, fee_amount, team_name)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [registrationId, item.id, item.itemType, item.title, item.appliedFee, subItem?.teamName || null]
+        );
+        const regEventId = evRes.insertId;
+
+        if (subItem?.teamMembers && subItem.teamMembers.length > 0) {
+          for (const member of subItem.teamMembers) {
+            if (member.name.trim()) {
+              await conn.execute(
+                `INSERT INTO registration_team_members (registration_event_id, member_name, member_email, member_phone)
+                 VALUES (?, ?, ?, ?)`,
+                [regEventId, member.name.trim(), member.email || null, member.phone || null]
+              );
+            }
+          }
+        }
+      }
+
+      // Store screenshot securely in DB if uploaded
+      if (screenshotBuffer && data.screenshot) {
+        await conn.execute(
+          `INSERT INTO payment_screenshots (registration_id, mime_type, file_size, file_name, image_data)
+           VALUES (?, ?, ?, ?, ?)`,
+          [
+            registrationId,
+            data.screenshot.mimeType,
+            screenshotBuffer.length,
+            data.screenshot.fileName,
+            screenshotBuffer,
+          ]
+        );
+      }
+
+      // Log initial audit entry
+      await conn.execute(
+        `INSERT INTO audit_logs (registration_id, admin_email, action, reason)
+         VALUES (?, ?, 'CREATED', 'Participant submitted registration awaiting verification')`,
+        [registrationId, session.email]
+      );
+
+      return { registrationId, registrationRef };
+    });
+
+    // Sync to Google Sheets if configured
+    const eventsSummary = items.map((i) => `${i.title} (₹${i.appliedFee})`).join('; ');
+    const teamSummary = items
+      .filter((i) => i.isTeam)
+      .map((i) => {
+        const sub = itemPayloadMap.get(i.id);
+        const members = (sub?.teamMembers || []).map((m) => m.name).filter(Boolean).join(', ');
+        return `${i.title}: ${sub?.teamName || 'Team'}${members ? ` [${members}]` : ''}`;
+      })
+      .join(' | ');
+
+    const sheetResult = await appendRegistrationToSheet({
+      registrationRef: saved.registrationRef,
+      fullName: data.fullName,
+      googleEmail: session.email,
+      phone: data.phone,
+      participantType: data.participantType,
+      collegeName,
+      internalRegNo,
+      eventsList: eventsSummary,
+      teamSummary,
+      totalAmount,
+      utr: utrNormalized,
+      status: 'PENDING',
+      createdAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+    });
+
+    if (sheetResult.synced) {
+      await pool
+        .execute('UPDATE registrations SET sheets_synced = 1 WHERE id = ?', [saved.registrationId])
+        .catch((syncMarkErr) => {
+          console.error('Non-fatal sheets_synced update error:', syncMarkErr);
+        });
+    }
+
+    return res.status(201).json({
+      registrationRef: saved.registrationRef,
+      status: 'PENDING',
+      totalAmount,
+      utr: utrNormalized,
+      sheetsSynced: sheetResult.synced,
+      events: items.map((i) => ({
+        itemId: i.id,
+        itemTitle: i.title,
+        itemType: i.itemType,
+        feeAmount: i.appliedFee,
+      })),
+    });
+  } catch (err: any) {
+    // Handle MySQL UNIQUE constraint violation (ER_DUP_ENTRY = 1062)
+    if (err?.code === 'ER_DUP_ENTRY' || err?.errno === 1062) {
+      const msg = String(err?.sqlMessage || err?.message || '');
+      if (msg.includes('utr_normalized') || msg.includes('uq_utr')) {
+        return res.status(409).json({
+          error: 'Duplicate UTR: This UTR / transaction reference has already been submitted by another registration.',
+          field: 'utr',
+        });
+      }
+      if (msg.includes('google_email')) {
+        return res.status(409).json({
+          error: 'A registration has already been submitted using this Google account.',
+          field: 'google_email',
+        });
+      }
+      return res.status(409).json({
+        error: 'Duplicate registration or transaction reference detected.',
+      });
+    }
+
+    const dbConnErrorCodes = new Set([
+      'ER_ACCESS_DENIED_ERROR',
+      'ER_DBACCESS_DENIED_ERROR',
+      'ER_BAD_DB_ERROR',
+      'ECONNREFUSED',
+      'ENOTFOUND',
+      'ETIMEDOUT',
+      'PROTOCOL_CONNECTION_LOST',
+    ]);
+    if (dbConnErrorCodes.has(String(err?.code || ''))) {
+      console.error('Registration database connectivity error:', err?.code, err?.message);
+      return res.status(503).json({
+        error: 'Registration database is temporarily unavailable. Please try again in a moment.',
+        code: 'DB_UNAVAILABLE',
+      });
+    }
+
+    console.error('Registration submission error:', err?.code || 'ERR', err?.message || err);
+    return res.status(500).json({
+      error: 'Unable to save your registration right now due to a server error. Please try again.',
+    });
+  }
+}
