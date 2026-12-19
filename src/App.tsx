@@ -18,6 +18,7 @@ import PricingPage from './pages/public/PricingPage';
 import RulesPage from './pages/public/RulesPage';
 import FaqsPage from './pages/public/FaqsPage';
 import ContactPage from './pages/public/ContactPage';
+import PrivacyPage from './pages/public/PrivacyPage';
 import RegisterPage from './pages/auth/RegisterPage';
 import LoginPage from './pages/auth/LoginPage';
 import ParticipantLoginPage from './pages/auth/ParticipantLoginPage';
@@ -140,6 +141,7 @@ export default function App() {
           <Route path="/rules" element={<RulesPage />} />
           <Route path="/faqs" element={<FaqsPage />} />
           <Route path="/contact" element={<ContactPage />} />
+          <Route path="/privacy" element={<PrivacyPage />} />
         </Route>
 
         {/* Auth */}

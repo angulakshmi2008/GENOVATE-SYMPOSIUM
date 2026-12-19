@@ -67,6 +67,7 @@ export default function Footer() {
             <Link to="/register" className="text-[var(--color-accent-lime)] hover:underline">Participant Registration</Link>
             <Link to="/participant-login" className="hover:text-[var(--color-text-title)] transition-colors">Participant Login</Link>
             <Link to="/login" className="hover:text-[var(--color-text-title)] transition-colors">Organizer Login</Link>
+            <Link to="/privacy" className="hover:text-[var(--color-text-title)] transition-colors">Privacy</Link>
           </div>
 
           <div className="text-[var(--color-text-dim)]">
