@@ -1,6 +1,8 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getSessionFromRequest } from '../_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured } from '../_lib/db.js';
+import { isGoogleSheetsConfigured } from '../_lib/sheets.js';
+import { exportAllFromSheets } from '../_lib/sheets-store.js';
 
 function escapeCsv(val: any): string {
   let s = val === null || val === undefined ? '' : String(val);
@@ -24,13 +26,93 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(401).json({ error: 'Unauthorized: Admin access required.' });
   }
 
-  if (!isDatabaseConfigured()) {
-    return res.status(503).json({ error: 'Database not configured.' });
+  const useMysql = isDatabaseConfigured();
+  const useSheets = !useMysql && isGoogleSheetsConfigured();
+
+  if (!useMysql && !useSheets) {
+    return res.status(503).json({ error: 'Storage not configured.' });
   }
 
   const format = String(req.query.format || 'csv').toLowerCase();
 
   try {
+    if (useSheets) {
+      const exported = await exportAllFromSheets();
+      if (format === 'backup' || format === 'json') {
+        const snapshot = {
+          exportedAt: new Date().toISOString(),
+          exportedBy: session.email,
+          storageBackend: 'sheets',
+          settings: exported.settings,
+          registrations: exported.registrations,
+        };
+        const fileName = `genovate-2027-backup-${new Date().toISOString().split('T')[0]}.json`;
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        return res.status(200).send(JSON.stringify(snapshot, null, 2));
+      }
+
+      const headers = [
+        'Registration Ref',
+        'Full Name',
+        'Google Email',
+        'Phone',
+        'Participant Type',
+        'College / Institution',
+        'Internal Reg No',
+        'Selected Events',
+        'Team Details',
+        'Total Fee (INR)',
+        'UTR Reference',
+        'Status',
+        'Status Reason',
+        'Reviewed By',
+        'Reviewed At',
+        'Submitted At',
+      ];
+      const lines = [headers.map(escapeCsv).join(',')];
+
+      for (const r of exported.registrations) {
+        const rEvents = r.events || [];
+        const evNames = rEvents.map((e) => `${e.itemTitle} (₹${e.feeAmount})`).join('; ');
+        const teamDesc = rEvents
+          .filter((e) => e.teamName)
+          .map((e) => {
+            const ms = (e.teamMembers || []).map((m) => m.name).join(', ');
+            return `${e.itemTitle}: ${e.teamName}${ms ? ` [${ms}]` : ''}`;
+          })
+          .join(' | ');
+
+        lines.push(
+          [
+            r.registrationRef,
+            r.fullName,
+            r.googleEmail,
+            r.phone,
+            r.participantType,
+            r.collegeName,
+            r.internalRegNo || '',
+            evNames,
+            teamDesc,
+            r.totalAmount,
+            r.utr || '',
+            r.status,
+            r.statusReason || '',
+            r.reviewedBy || '',
+            r.reviewedAt || '',
+            r.createdAt,
+          ]
+            .map(escapeCsv)
+            .join(',')
+        );
+      }
+
+      const fileName = `genovate-2027-registrations-${new Date().toISOString().split('T')[0]}.csv`;
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      return res.status(200).send(lines.join('\n'));
+    }
+
     const pool = await getInitializedPool();
     const [regs]: any = await pool.query('SELECT * FROM registrations ORDER BY created_at DESC');
     const [events]: any = await pool.query('SELECT * FROM registration_events');

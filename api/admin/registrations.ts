@@ -2,7 +2,12 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import { getSessionFromRequest, verifySameOriginRequest } from '../_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured, withTransaction } from '../_lib/db.js';
-import { appendRegistrationToSheet, updateStatusInSheet } from '../_lib/sheets.js';
+import { appendRegistrationToSheet, isGoogleSheetsConfigured, updateStatusInSheet } from '../_lib/sheets.js';
+import {
+  SheetsStoreError,
+  applyAdminActionInSheets,
+  listAdminRegistrationsFromSheets,
+} from '../_lib/sheets-store.js';
 
 class RegistrationNotFoundError extends Error {}
 
@@ -18,16 +23,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(401).json({ error: 'Unauthorized: Organizer admin session required.' });
   }
 
-  if (!isDatabaseConfigured()) {
-    return res.status(503).json({ error: 'MySQL database is not configured.' });
+  const useMysql = isDatabaseConfigured();
+  const useSheets = !useMysql && isGoogleSheetsConfigured();
+
+  if (!useMysql && !useSheets) {
+    return res.status(503).json({ error: 'Backend storage is not configured.' });
   }
 
   if (req.method === 'GET') {
     try {
-      const pool = await getInitializedPool();
       const q = String(req.query.q || '').trim().toLowerCase();
       const status = String(req.query.status || 'ALL').toUpperCase();
       const type = String(req.query.type || 'ALL').toLowerCase();
+
+      if (useSheets) {
+        const registrations = await listAdminRegistrationsFromSheets({ q, status, type });
+        return res.status(200).json({ registrations });
+      }
+
+      const pool = await getInitializedPool();
 
       const conditions: string[] = [];
       const params: any[] = [];
@@ -171,6 +185,35 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const { registrationId, action, reason } = parsed.data;
 
+    if ((action === 'REJECTED' || action === 'FLAGGED') && (!reason || reason.trim().length < 3)) {
+      return res.status(400).json({
+        error: `A clear reason is required when marking a registration as ${action}.`,
+      });
+    }
+
+    if (useSheets) {
+      try {
+        const result = await applyAdminActionInSheets({
+          registrationId,
+          action,
+          reason,
+          adminEmail: session.email,
+        });
+        return res.status(200).json({
+          ok: true,
+          registrationRef: result.registrationRef,
+          status: result.status,
+          sheetsSynced: result.sheetsSynced,
+        });
+      } catch (err: any) {
+        if (err instanceof SheetsStoreError && err.code === 'NOT_FOUND') {
+          return res.status(404).json({ error: 'Registration record not found.' });
+        }
+        console.error('Admin sheets store action error:', err);
+        return res.status(500).json({ error: 'Failed to update registration status.' });
+      }
+    }
+
     if (action === 'SYNC_SHEET') {
       try {
         const pool = await getInitializedPool();
@@ -235,12 +278,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         console.error('Admin sheet retry sync error:', err);
         return res.status(500).json({ error: 'Retry sync failed due to a server error.' });
       }
-    }
-
-    if ((action === 'REJECTED' || action === 'FLAGGED') && (!reason || reason.trim().length < 3)) {
-      return res.status(400).json({
-        error: `A clear reason is required when marking a registration as ${action}.`,
-      });
     }
 
     try {

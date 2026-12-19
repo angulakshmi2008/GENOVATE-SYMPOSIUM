@@ -106,7 +106,18 @@ export default function AdminDashboard() {
 
         <div className="p-6 rounded-2xl bg-[#0d0d0d] border border-white/5 text-xs font-mono space-y-1.5">
           <span className="text-[11px] text-gray-400 uppercase block">Integration Status</span>
-          <div>MySQL: <span className={health?.databaseConnected ? 'text-[#39ff14]' : 'text-rose-400'}>{health?.databaseConnected ? 'Connected' : 'Not Connected'}</span></div>
+          <div>
+            Storage:{' '}
+            <span className={health?.databaseConnected ? 'text-[#39ff14]' : 'text-rose-400'}>
+              {health?.storageBackend === 'mysql'
+                ? 'MySQL Connected'
+                : health?.storageBackend === 'sheets'
+                  ? 'Google Sheets Bridge'
+                  : health?.databaseConnected
+                    ? 'Connected'
+                    : 'Not Connected'}
+            </span>
+          </div>
           <div>Google OAuth: <span className={health?.googleOAuthConfigured ? 'text-[#39ff14]' : 'text-amber-400'}>{health?.googleOAuthConfigured ? 'Configured' : 'Pending'}</span></div>
           <div>Google Sheets: <span className={health?.googleSheetsConfigured ? 'text-[#39ff14]' : 'text-amber-400'}>{health?.googleSheetsConfigured ? 'Active' : 'Pending'}</span></div>
         </div>

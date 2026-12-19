@@ -5,7 +5,12 @@ import { getSessionFromRequest, verifySameOriginRequest } from '../_lib/auth.js'
 import { getInitializedPool, isDatabaseConfigured, withTransaction } from '../_lib/db.js';
 import { calculateAuthoritativeTotal, type ServerCatalogItem } from '../_lib/pricing.js';
 import { listEventsFromDb } from '../_lib/events.js';
-import { appendRegistrationToSheet } from '../_lib/sheets.js';
+import { appendRegistrationToSheet, isGoogleSheetsConfigured } from '../_lib/sheets.js';
+import {
+  SheetsStoreError,
+  getPublicConfigFromSheets,
+  submitRegistrationToSheets,
+} from '../_lib/sheets-store.js';
 
 const teamMemberSchema = z.object({
   name: z.string().trim().min(2).max(120),
@@ -85,9 +90,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(403).json({ error: 'Cross-origin request rejected.' });
   }
 
-  if (!isDatabaseConfigured()) {
+  const useMysql = isDatabaseConfigured();
+  const useSheets = !useMysql && isGoogleSheetsConfigured();
+
+  if (!useMysql && !useSheets) {
     return res.status(503).json({
-      error: 'Database storage is not configured on the server. Registrations cannot be accepted until MySQL is connected.',
+      error: 'Backend storage is not configured on the server. Registrations cannot be accepted until storage is connected.',
       code: 'DB_NOT_CONFIGURED',
     });
   }
@@ -113,9 +121,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const isInternal = data.participantType === 'internal';
 
   try {
-    const pool = await getInitializedPool();
-    const [settingRows]: any = await pool.query('SELECT internal_regno_regex FROM symposium_settings WHERE id = 1 LIMIT 1');
-    const regNoRegexStr = settingRows?.[0]?.internal_regno_regex || '^[A-Za-z0-9\\-\\/]{6,20}$';
+    const pool = useMysql ? await getInitializedPool() : null;
+    let regNoRegexStr = '^[A-Za-z0-9\\-\\/]{6,20}$';
+    let catalogSourceEvents;
+
+    if (pool) {
+      const [settingRows]: any = await pool.query('SELECT internal_regno_regex FROM symposium_settings WHERE id = 1 LIMIT 1');
+      regNoRegexStr = settingRows?.[0]?.internal_regno_regex || regNoRegexStr;
+      catalogSourceEvents = await listEventsFromDb(pool);
+    } else {
+      const sheetsCfg = await getPublicConfigFromSheets();
+      regNoRegexStr = sheetsCfg.settings.internalRegnoRegex || regNoRegexStr;
+      catalogSourceEvents = sheetsCfg.events;
+    }
 
     // Validate Internal vs External details
     let collegeName = 'SIMATS Engineering';
@@ -150,8 +168,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       internalRegNo = null;
     }
 
-    // Authoritative live event catalog & fee calculation from MySQL
-    const dbEvents = await listEventsFromDb(pool);
+    // Authoritative live event catalog & fee calculation from backend source of truth
+    const dbEvents = catalogSourceEvents;
     const dynamicCatalog = new Map<string, ServerCatalogItem>(
       dbEvents.map((ev) => [
         ev.id,
@@ -245,96 +263,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const registrationRef = generateRef();
-
-    const saved = await withTransaction(async (conn) => {
-      // Ensure authenticated Google user record exists in MySQL
-      await conn.execute(
-        `INSERT INTO users (google_sub, email, name, avatar_url, role)
-         VALUES (?, ?, ?, ?, 'participant')
-         ON DUPLICATE KEY UPDATE
-           name = VALUES(name),
-           avatar_url = COALESCE(VALUES(avatar_url), avatar_url)`,
-        [session.sub || `oauth_${session.email}`, session.email, session.name || data.fullName, session.avatarUrl || null]
-      );
-
-      const [uRows]: any = await conn.query('SELECT id FROM users WHERE email = ? LIMIT 1', [session.email]);
-      if (!uRows || uRows.length === 0) {
-        throw new Error('Authenticated user record not found in database.');
-      }
-      const userId = uRows[0].id;
-
-      // Insert registration (status strictly PENDING)
-      const [regResult]: any = await conn.execute(
-        `INSERT INTO registrations (
-          registration_ref, user_id, full_name, google_email, phone,
-          participant_type, college_name, internal_reg_no, rules_accepted,
-          total_amount, utr_normalized, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'PENDING')`,
-        [
-          registrationRef,
-          userId,
-          data.fullName,
-          session.email,
-          data.phone,
-          data.participantType,
-          collegeName,
-          internalRegNo,
-          totalAmount,
-          utrNormalized,
-        ]
-      );
-
-      const registrationId = regResult.insertId;
-
-      // Insert selected events & team members
-      for (const item of items) {
-        const subItem = itemPayloadMap.get(item.id);
-        const [evRes]: any = await conn.execute(
-          `INSERT INTO registration_events (registration_id, item_id, item_type, item_title, fee_amount, team_name)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [registrationId, item.id, item.itemType, item.title, item.appliedFee, subItem?.teamName || null]
-        );
-        const regEventId = evRes.insertId;
-
-        if (subItem?.teamMembers && subItem.teamMembers.length > 0) {
-          for (const member of subItem.teamMembers) {
-            if (member.name.trim()) {
-              await conn.execute(
-                `INSERT INTO registration_team_members (registration_event_id, member_name, member_email, member_phone)
-                 VALUES (?, ?, ?, ?)`,
-                [regEventId, member.name.trim(), member.email || null, member.phone || null]
-              );
-            }
-          }
-        }
-      }
-
-      // Store screenshot securely in DB if uploaded
-      if (screenshotBuffer && data.screenshot) {
-        await conn.execute(
-          `INSERT INTO payment_screenshots (registration_id, mime_type, file_size, file_name, image_data)
-           VALUES (?, ?, ?, ?, ?)`,
-          [
-            registrationId,
-            data.screenshot.mimeType,
-            screenshotBuffer.length,
-            sanitizeUploadFilename(data.screenshot.fileName),
-            screenshotBuffer,
-          ]
-        );
-      }
-
-      // Log initial audit entry
-      await conn.execute(
-        `INSERT INTO audit_logs (registration_id, admin_email, action, reason)
-         VALUES (?, ?, 'CREATED', 'Participant submitted registration awaiting verification')`,
-        [registrationId, session.email]
-      );
-
-      return { registrationId, registrationRef };
-    });
-
-    // Sync to Google Sheets if configured
     const eventsSummary = items.map((i) => `${i.title} (₹${i.appliedFee})`).join('; ');
     const teamSummary = items
       .filter((i) => i.isTeam)
@@ -345,36 +273,179 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       })
       .join(' | ');
 
-    const sheetResult = await appendRegistrationToSheet({
-      registrationRef: saved.registrationRef,
-      fullName: data.fullName,
-      googleEmail: session.email,
-      phone: data.phone,
-      participantType: data.participantType,
-      collegeName,
-      internalRegNo,
-      eventsList: eventsSummary,
-      teamSummary,
-      totalAmount,
-      utr: utrNormalized,
-      status: 'PENDING',
-      createdAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
-    });
+    let sheetsSynced = false;
 
-    if (sheetResult.synced) {
-      await pool
-        .execute('UPDATE registrations SET sheets_synced = 1 WHERE id = ?', [saved.registrationId])
-        .catch((syncMarkErr) => {
-          console.error('Non-fatal sheets_synced update error:', syncMarkErr);
-        });
+    if (useSheets) {
+      const createdAtIso = new Date().toISOString();
+      const storedEvents = items.map((item) => {
+        const subItem = itemPayloadMap.get(item.id);
+        const members = (subItem?.teamMembers || [])
+          .filter((m) => m.name.trim().length > 0)
+          .map((m) => ({
+            name: m.name.trim(),
+            email: m.email || null,
+            phone: m.phone || null,
+          }));
+        return {
+          itemId: item.id,
+          itemType: item.itemType,
+          itemTitle: item.title,
+          feeAmount: item.appliedFee,
+          teamName: subItem?.teamName || null,
+          teamMembers: members,
+        };
+      });
+
+      const sheetSave = await submitRegistrationToSheets({
+        registration: {
+          registrationRef,
+          fullName: data.fullName,
+          googleEmail: session.email,
+          phone: data.phone,
+          participantType: data.participantType,
+          collegeName,
+          internalRegNo,
+          totalAmount,
+          utr: utrNormalized,
+          eventsList: eventsSummary,
+          teamSummary,
+          events: storedEvents,
+          createdAt: createdAtIso,
+        },
+        screenshot:
+          screenshotBuffer && data.screenshot
+            ? {
+                fileName: sanitizeUploadFilename(data.screenshot.fileName),
+                mimeType: data.screenshot.mimeType,
+                fileSize: screenshotBuffer.length,
+                base64Data: screenshotBuffer.toString('base64'),
+              }
+            : null,
+      });
+
+      sheetsSynced = Boolean(sheetSave.sheetsSynced);
+    } else if (pool) {
+      const saved = await withTransaction(async (conn) => {
+        // Ensure authenticated Google user record exists in MySQL
+        await conn.execute(
+          `INSERT INTO users (google_sub, email, name, avatar_url, role)
+           VALUES (?, ?, ?, ?, 'participant')
+           ON DUPLICATE KEY UPDATE
+             name = VALUES(name),
+             avatar_url = COALESCE(VALUES(avatar_url), avatar_url)`,
+          [session.sub || `oauth_${session.email}`, session.email, session.name || data.fullName, session.avatarUrl || null]
+        );
+
+        const [uRows]: any = await conn.query('SELECT id FROM users WHERE email = ? LIMIT 1', [session.email]);
+        if (!uRows || uRows.length === 0) {
+          throw new Error('Authenticated user record not found in database.');
+        }
+        const userId = uRows[0].id;
+
+        // Insert registration (status strictly PENDING)
+        const [regResult]: any = await conn.execute(
+          `INSERT INTO registrations (
+            registration_ref, user_id, full_name, google_email, phone,
+            participant_type, college_name, internal_reg_no, rules_accepted,
+            total_amount, utr_normalized, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'PENDING')`,
+          [
+            registrationRef,
+            userId,
+            data.fullName,
+            session.email,
+            data.phone,
+            data.participantType,
+            collegeName,
+            internalRegNo,
+            totalAmount,
+            utrNormalized,
+          ]
+        );
+
+        const registrationId = regResult.insertId;
+
+        // Insert selected events & team members
+        for (const item of items) {
+          const subItem = itemPayloadMap.get(item.id);
+          const [evRes]: any = await conn.execute(
+            `INSERT INTO registration_events (registration_id, item_id, item_type, item_title, fee_amount, team_name)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [registrationId, item.id, item.itemType, item.title, item.appliedFee, subItem?.teamName || null]
+          );
+          const regEventId = evRes.insertId;
+
+          if (subItem?.teamMembers && subItem.teamMembers.length > 0) {
+            for (const member of subItem.teamMembers) {
+              if (member.name.trim()) {
+                await conn.execute(
+                  `INSERT INTO registration_team_members (registration_event_id, member_name, member_email, member_phone)
+                   VALUES (?, ?, ?, ?)`,
+                  [regEventId, member.name.trim(), member.email || null, member.phone || null]
+                );
+              }
+            }
+          }
+        }
+
+        // Store screenshot securely in DB if uploaded
+        if (screenshotBuffer && data.screenshot) {
+          await conn.execute(
+            `INSERT INTO payment_screenshots (registration_id, mime_type, file_size, file_name, image_data)
+             VALUES (?, ?, ?, ?, ?)`,
+            [
+              registrationId,
+              data.screenshot.mimeType,
+              screenshotBuffer.length,
+              sanitizeUploadFilename(data.screenshot.fileName),
+              screenshotBuffer,
+            ]
+          );
+        }
+
+        // Log initial audit entry
+        await conn.execute(
+          `INSERT INTO audit_logs (registration_id, admin_email, action, reason)
+           VALUES (?, ?, 'CREATED', 'Participant submitted registration awaiting verification')`,
+          [registrationId, session.email]
+        );
+
+        return { registrationId, registrationRef };
+      });
+
+      const sheetResult = await appendRegistrationToSheet({
+        registrationRef: saved.registrationRef,
+        fullName: data.fullName,
+        googleEmail: session.email,
+        phone: data.phone,
+        participantType: data.participantType,
+        collegeName,
+        internalRegNo,
+        eventsList: eventsSummary,
+        teamSummary,
+        totalAmount,
+        utr: utrNormalized,
+        status: 'PENDING',
+        createdAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+      });
+
+      sheetsSynced = sheetResult.synced;
+
+      if (sheetResult.synced) {
+        await pool
+          .execute('UPDATE registrations SET sheets_synced = 1 WHERE id = ?', [saved.registrationId])
+          .catch((syncMarkErr) => {
+            console.error('Non-fatal sheets_synced update error:', syncMarkErr);
+          });
+      }
     }
 
     return res.status(201).json({
-      registrationRef: saved.registrationRef,
+      registrationRef,
       status: 'PENDING',
       totalAmount,
       utr: utrNormalized,
-      sheetsSynced: sheetResult.synced,
+      sheetsSynced,
       events: items.map((i) => ({
         itemId: i.id,
         itemTitle: i.title,
@@ -383,6 +454,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       })),
     });
   } catch (err: any) {
+    if (err instanceof SheetsStoreError) {
+      if (err.code === 'DUP_UTR') {
+        return res.status(409).json({
+          error: err.message,
+          field: 'utr',
+        });
+      }
+      if (err.code === 'DUP_EMAIL') {
+        return res.status(409).json({
+          error: err.message,
+          field: 'google_email',
+        });
+      }
+    }
     // Handle MySQL UNIQUE constraint violation (ER_DUP_ENTRY = 1062)
     if (err?.code === 'ER_DUP_ENTRY' || err?.errno === 1062) {
       const msg = String(err?.sqlMessage || err?.message || '');

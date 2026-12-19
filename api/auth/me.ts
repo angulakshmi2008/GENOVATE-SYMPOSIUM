@@ -13,6 +13,8 @@ import {
 } from '../_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured } from '../_lib/db.js';
 import { listEventsFromDb } from '../_lib/events.js';
+import { isGoogleSheetsConfigured } from '../_lib/sheets.js';
+import { getParticipantDataFromSheets } from '../_lib/sheets-store.js';
 
 const OTP_COOKIE_NAME = 'genovate_otp_challenge';
 
@@ -298,9 +300,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   let liveEvents: any[] = [];
 
   if (session.role === 'participant') {
-    if (!isDatabaseConfigured()) {
-      console.error('[Participant Portal DB Error] Database environment variables are not configured.');
+    const useMysql = isDatabaseConfigured();
+    const useSheets = !useMysql && isGoogleSheetsConfigured();
+
+    if (!useMysql && !useSheets) {
+      console.error('[Participant Portal DB Error] Neither MySQL nor Google Sheets storage is configured.');
       databaseError = 'Registration details are temporarily unavailable. Please try again.';
+    } else if (useSheets) {
+      try {
+        const sheetsData = await getParticipantDataFromSheets(session.email);
+        databaseConnected = true;
+        registrations.push(...sheetsData.registrations);
+        announcements = {
+          eventDate: sheetsData.settings.eventDate,
+          eventTime: sheetsData.settings.eventTime,
+          dateDisplay: sheetsData.settings.dateDisplay,
+          whatsappGroupLink: sheetsData.settings.whatsappGroupLink,
+          paymentInstructions: sheetsData.settings.paymentInstructions,
+        };
+        liveEvents = sheetsData.events;
+      } catch (err: any) {
+        console.error('[Participant Portal Sheets Error]', err?.message || err);
+        databaseConnected = false;
+        databaseError = 'Registration details are temporarily unavailable. Please try again.';
+      }
     } else {
       try {
         const pool = await getInitializedPool();

@@ -2,6 +2,8 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { z } from 'zod';
 import { checkRateLimit, getClientIp, verifySameOriginRequest } from './_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured } from './_lib/db.js';
+import { isGoogleSheetsConfigured } from './_lib/sheets.js';
+import { saveContactToSheets } from './_lib/sheets-store.js';
 
 const contactSchema = z.object({
   name: z.string().trim().min(2).max(120),
@@ -24,9 +26,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(429).json({ error: 'Too many inquiries sent. Please try again later.' });
   }
 
-  if (!isDatabaseConfigured()) {
+  const useMysql = isDatabaseConfigured();
+  const useSheets = !useMysql && isGoogleSheetsConfigured();
+
+  if (!useMysql && !useSheets) {
     return res.status(503).json({
-      error: 'Database is not configured on the server. Contact message could not be saved.',
+      error: 'Storage is not configured on the server. Contact message could not be saved.',
     });
   }
 
@@ -36,11 +41,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    const pool = await getInitializedPool();
-    await pool.execute(
-      `INSERT INTO contact_messages (name, email, subject, message) VALUES (?, ?, ?, ?)`,
-      [parsed.data.name, parsed.data.email, parsed.data.subject || null, parsed.data.message]
-    );
+    if (useMysql) {
+      const pool = await getInitializedPool();
+      await pool.execute(
+        `INSERT INTO contact_messages (name, email, subject, message) VALUES (?, ?, ?, ?)`,
+        [parsed.data.name, parsed.data.email, parsed.data.subject || null, parsed.data.message]
+      );
+    } else {
+      await saveContactToSheets({
+        name: parsed.data.name,
+        email: parsed.data.email,
+        subject: parsed.data.subject || null,
+        message: parsed.data.message,
+      });
+    }
     return res.status(201).json({ ok: true });
   } catch (err) {
     console.error('Contact save error:', err);

@@ -3,7 +3,12 @@ import { z } from 'zod';
 import { getSessionFromRequest, verifySameOriginRequest } from '../_lib/auth.js';
 import { getInitializedPool, isDatabaseConfigured } from '../_lib/db.js';
 import { isGoogleSheetsConfigured } from '../_lib/sheets.js';
-import { listEventsFromDb, OFFICIAL_SYMPOSIUM_DEFAULTS } from '../_lib/events.js';
+import { listEventsFromDb } from '../_lib/events.js';
+import {
+  getPublicConfigFromSheets,
+  saveEventsToSheets,
+  saveSettingsToSheets,
+} from '../_lib/sheets-store.js';
 
 const updateSchema = z.object({
   eventDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD format'),
@@ -63,27 +68,46 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(401).json({ error: 'Unauthorized: Organizer admin session required.' });
   }
 
-  if (!isDatabaseConfigured()) {
-    return res.status(503).json({ error: 'MySQL database is not configured.' });
+  const useMysql = isDatabaseConfigured();
+  const useSheets = !useMysql && isGoogleSheetsConfigured();
+
+  if (!useMysql && !useSheets) {
+    return res.status(503).json({ error: 'Backend storage is not configured.' });
   }
 
-  let pool;
-  try {
-    pool = await getInitializedPool();
-  } catch (err: any) {
-    console.error('[Admin Settings DB Error]', err?.code || 'ERR', err?.message || err);
-    return res.status(503).json({ error: 'Unable to connect to MySQL database.' });
+  let pool: any = null;
+  if (useMysql) {
+    try {
+      pool = await getInitializedPool();
+    } catch (err: any) {
+      console.error('[Admin Settings DB Error]', err?.code || 'ERR', err?.message || err);
+      return res.status(503).json({ error: 'Unable to connect to MySQL database.' });
+    }
   }
 
   if (req.method === 'GET') {
+    if (useSheets) {
+      try {
+        const sheetsCfg = await getPublicConfigFromSheets();
+        return res.status(200).json({
+          settings: sheetsCfg.settings,
+          events: sheetsCfg.events,
+          googleSheetsConfigured: true,
+        });
+      } catch (err: any) {
+        console.error('[Admin Settings Sheets Error]', err?.message || err);
+        return res.status(503).json({ error: 'Unable to load settings from Google Sheets.' });
+      }
+    }
+
     const [rows]: any = await pool.query('SELECT * FROM symposium_settings WHERE id = 1 LIMIT 1');
     const row = rows?.[0];
     const events = await listEventsFromDb(pool);
     return res.status(200).json({
       settings: {
-        eventDate: row?.event_date || OFFICIAL_SYMPOSIUM_DEFAULTS.eventDate,
-        eventTime: row?.event_time || OFFICIAL_SYMPOSIUM_DEFAULTS.eventTime,
-        dateDisplay: row?.date_display || OFFICIAL_SYMPOSIUM_DEFAULTS.dateDisplay,
+        eventDate: row?.event_date || '2027-02-01',
+        eventTime: row?.event_time ?? '08:00',
+        dateDisplay: row?.date_display || '01 – 02 February 2027',
         whatsappGroupLink: row?.whatsapp_group_link || null,
         paymentQrDataUrl: row?.payment_qr_data_url || null,
         paymentAccountDetails: row?.payment_account_details || null,
@@ -106,11 +130,47 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const maxMembers = d.isTeam ? Math.max(minMembers, d.maxTeamMembers) : Math.max(1, d.maxTeamMembers);
     const categoryLabel =
       d.category?.trim() || (d.classification === 'technical' ? 'Technical' : 'Non-Technical');
+    const teamSize = formatTeamSizeLabel(d.isTeam, minMembers, maxMembers, d.teamSize);
+
+    if (useSheets) {
+      const sheetsCfg = await getPublicConfigFromSheets();
+      const maxOrder = sheetsCfg.events.reduce((m, e) => Math.max(m, e.number || 0), 0);
+      const nextOrder = d.number ?? maxOrder + 1;
+      const newId = d.id || `event-${Date.now()}`;
+      const created = {
+        id: newId,
+        number: nextOrder,
+        title: d.title,
+        category: categoryLabel,
+        classification: d.classification,
+        eventDate: d.eventDate || null,
+        timing: d.timing?.trim() || null,
+        shortDescription: d.shortDescription,
+        fullDescription: d.fullDescription,
+        rules: d.rules,
+        instructions: d.instructions,
+        feeAmount: d.feeAmount,
+        isTeam: d.isTeam,
+        minTeamMembers: minMembers,
+        maxTeamMembers: maxMembers,
+        teamSize,
+        participation: (d.isTeam ? 'Team' : 'Individual') as 'Team' | 'Individual',
+        venue: d.venue || null,
+        duration: d.duration || null,
+        coordinatorName: d.coordinatorName || null,
+        coordinatorPhone: d.coordinatorPhone || null,
+        registrationEnabled: d.registrationEnabled,
+      };
+      const updatedEvents = [...sheetsCfg.events.filter((e) => e.id !== newId), created].sort(
+        (a, b) => a.number - b.number
+      );
+      await saveEventsToSheets(updatedEvents);
+      return res.status(201).json({ ok: true, events: updatedEvents });
+    }
 
     const [maxRows]: any = await pool.query('SELECT COALESCE(MAX(sort_order), 0) AS maxOrder FROM events');
     const nextOrder = d.number ?? Number(maxRows?.[0]?.maxOrder || 0) + 1;
     const newId = d.id || `event-${Date.now()}`;
-    const teamSize = formatTeamSizeLabel(d.isTeam, minMembers, maxMembers, d.teamSize);
 
     await pool.execute(
       `INSERT INTO events (
@@ -159,6 +219,40 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const categoryLabel =
       d.category?.trim() || (d.classification === 'technical' ? 'Technical' : 'Non-Technical');
     const teamSize = formatTeamSizeLabel(d.isTeam, minMembers, maxMembers, d.teamSize);
+
+    if (useSheets) {
+      const sheetsCfg = await getPublicConfigFromSheets();
+      const idx = sheetsCfg.events.findIndex((e) => e.id === d.id);
+      if (idx < 0) {
+        return res.status(404).json({ error: 'Event not found in storage.' });
+      }
+      const nextEvents = [...sheetsCfg.events];
+      nextEvents[idx] = {
+        ...nextEvents[idx],
+        title: d.title,
+        category: categoryLabel,
+        classification: d.classification,
+        eventDate: d.eventDate || null,
+        timing: d.timing?.trim() || null,
+        shortDescription: d.shortDescription,
+        fullDescription: d.fullDescription,
+        rules: d.rules,
+        instructions: d.instructions,
+        feeAmount: d.feeAmount,
+        isTeam: d.isTeam,
+        minTeamMembers: minMembers,
+        maxTeamMembers: maxMembers,
+        teamSize,
+        participation: (d.isTeam ? 'Team' : 'Individual') as 'Team' | 'Individual',
+        venue: d.venue || null,
+        duration: d.duration || null,
+        coordinatorName: d.coordinatorName || null,
+        coordinatorPhone: d.coordinatorPhone || null,
+        registrationEnabled: d.registrationEnabled,
+      };
+      await saveEventsToSheets(nextEvents);
+      return res.status(200).json({ ok: true, events: nextEvents });
+    }
 
     const [result]: any = await pool.execute(
       `UPDATE events
@@ -229,6 +323,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       } catch {
         return res.status(400).json({ error: 'Invalid regular expression for internal registration number.' });
       }
+    }
+
+    if (useSheets) {
+      await saveSettingsToSheets({
+        eventDate: d.eventDate,
+        eventTime: d.eventTime || null,
+        dateDisplay: d.dateDisplay,
+        whatsappGroupLink: d.whatsappGroupLink || null,
+        paymentQrDataUrl: d.paymentQrDataUrl || null,
+        paymentAccountDetails: d.paymentAccountDetails || null,
+        paymentInstructions: d.paymentInstructions || null,
+        internalRegnoRegex: d.internalRegnoRegex || '^[A-Za-z0-9\\-\\/]{6,20}$',
+        sheetsSpreadsheetUrl: d.sheetsSpreadsheetUrl || null,
+      });
+      return res.status(200).json({ ok: true });
     }
 
     await pool.execute(

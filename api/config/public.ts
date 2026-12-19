@@ -2,24 +2,15 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getInitializedPool, isDatabaseConfigured } from '../_lib/db.js';
 import { getGoogleClientId, getGoogleClientSecret, isAdminConfigured, isAuthSecretConfigured, isGoogleOAuthConfigured } from '../_lib/auth.js';
 import { isGoogleSheetsConfigured } from '../_lib/sheets.js';
-import { DEFAULT_EVENTS_CATALOG, listEventsFromDb, OFFICIAL_SYMPOSIUM_DEFAULTS } from '../_lib/events.js';
+import { getDefaultSymposiumSettings, getPublicConfigFromSheets } from '../_lib/sheets-store.js';
+import { DEFAULT_EVENTS_CATALOG, listEventsFromDb } from '../_lib/events.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const defaults = {
-    eventDate: OFFICIAL_SYMPOSIUM_DEFAULTS.eventDate,
-    eventTime: OFFICIAL_SYMPOSIUM_DEFAULTS.eventTime as string | null,
-    dateDisplay: OFFICIAL_SYMPOSIUM_DEFAULTS.dateDisplay,
-    whatsappGroupLink: null as string | null,
-    paymentQrDataUrl: null as string | null,
-    paymentAccountDetails: null as string | null,
-    paymentInstructions:
-      'Scan the official organizer QR code and submit the exact payable amount along with the transaction reference (UTR) and payment screenshot.',
-    internalRegnoRegex: '^[A-Za-z0-9\\-\\/]{6,20}$',
-  };
+  const defaults = getDefaultSymposiumSettings();
 
   let dbConnected = false;
   let settings = { ...defaults };
@@ -41,9 +32,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           paymentAccountDetails: row.payment_account_details || null,
           paymentInstructions: row.payment_instructions || defaults.paymentInstructions,
           internalRegnoRegex: row.internal_regno_regex || defaults.internalRegnoRegex,
+          sheetsSpreadsheetUrl: row.sheets_spreadsheet_url || defaults.sheetsSpreadsheetUrl,
         };
       }
       events = await listEventsFromDb(pool);
+    } catch {
+      dbConnected = false;
+    }
+  } else if (isGoogleSheetsConfigured()) {
+    try {
+      const sheetsConfig = await getPublicConfigFromSheets();
+      dbConnected = true;
+      settings = sheetsConfig.settings;
+      events = sheetsConfig.events;
     } catch {
       dbConnected = false;
     }
@@ -53,7 +54,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   return res.status(200).json({
     googleClientId: getGoogleClientId(),
     readiness: {
-      databaseConfigured: isDatabaseConfigured(),
+      databaseConfigured: isDatabaseConfigured() || isGoogleSheetsConfigured(),
       databaseConnected: dbConnected,
       googleOAuthConfigured: isGoogleOAuthConfigured(),
       googleOAuthRedirectConfigured: Boolean(getGoogleClientSecret()),
