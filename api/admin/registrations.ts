@@ -8,7 +8,7 @@ import {
   applyAdminActionInSheets,
   listAdminRegistrationsFromSheets,
 } from '../_lib/sheets-store.js';
-import { sendAcceptanceEmail } from '../_lib/email.js';
+import { generateAttendanceCode, sendAcceptanceEmail } from '../_lib/email.js';
 
 class RegistrationNotFoundError extends Error {}
 
@@ -202,7 +202,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         });
 
         let acceptanceEmailSent = false;
-        let attendanceCode: string | null = null;
+        let attendanceCode: string | null = action === 'APPROVED' ? generateAttendanceCode(result.registrationRef) : null;
         if (action === 'APPROVED' && result.registration) {
           try {
             const mailRes = await sendAcceptanceEmail({
@@ -342,7 +342,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       await updateStatusInSheet(regRef, action);
 
       let acceptanceEmailSent = false;
-      let attendanceCode: string | null = null;
+      let attendanceCode: string | null = action === 'APPROVED' ? generateAttendanceCode(regRef) : null;
       if (action === 'APPROVED') {
         try {
           const pool = await getInitializedPool();
