@@ -8,6 +8,7 @@ import {
   applyAdminActionInSheets,
   listAdminRegistrationsFromSheets,
 } from '../_lib/sheets-store.js';
+import { sendAcceptanceEmail } from '../_lib/email.js';
 
 class RegistrationNotFoundError extends Error {}
 
@@ -199,11 +200,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           reason,
           adminEmail: session.email,
         });
+
+        let acceptanceEmailSent = false;
+        let attendanceCode: string | null = null;
+        if (action === 'APPROVED' && result.registration) {
+          try {
+            const mailRes = await sendAcceptanceEmail({
+              registrationRef: result.registration.registrationRef,
+              fullName: result.registration.fullName,
+              googleEmail: result.registration.googleEmail,
+              phone: result.registration.phone,
+              participantType: result.registration.participantType,
+              collegeName: result.registration.collegeName,
+              internalRegNo: result.registration.internalRegNo,
+              totalAmount: result.registration.totalAmount,
+              utr: result.registration.utr,
+              events: (result.registration.events || []).map((ev) => ({
+                itemTitle: ev.itemTitle,
+                itemType: ev.itemType,
+                feeAmount: ev.feeAmount,
+                teamName: ev.teamName,
+                teamMembers: ev.teamMembers || [],
+              })),
+            });
+            acceptanceEmailSent = Boolean(mailRes.sent);
+            attendanceCode = mailRes.attendanceCode;
+          } catch (mailErr: any) {
+            console.error('Non-fatal acceptance email error (sheets):', mailErr?.message || mailErr);
+          }
+        }
+
         return res.status(200).json({
           ok: true,
           registrationRef: result.registrationRef,
           status: result.status,
           sheetsSynced: result.sheetsSynced,
+          acceptanceEmailSent,
+          attendanceCode,
         });
       } catch (err: any) {
         if (err instanceof SheetsStoreError && err.code === 'NOT_FOUND') {
@@ -308,7 +341,62 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       await updateStatusInSheet(regRef, action);
 
-      return res.status(200).json({ ok: true, registrationRef: regRef, status: action });
+      let acceptanceEmailSent = false;
+      let attendanceCode: string | null = null;
+      if (action === 'APPROVED') {
+        try {
+          const pool = await getInitializedPool();
+          const [regRows]: any = await pool.query('SELECT * FROM registrations WHERE id = ? LIMIT 1', [registrationId]);
+          const [evRows]: any = await pool.query(
+            'SELECT id, item_title, item_type, fee_amount, team_name FROM registration_events WHERE registration_id = ?',
+            [registrationId]
+          );
+          const evIds = (evRows || []).map((e: any) => e.id);
+          let memberRows: any[] = [];
+          if (evIds.length > 0) {
+            const [mRows]: any = await pool.query(
+              'SELECT registration_event_id, member_name FROM registration_team_members WHERE registration_event_id IN (?)',
+              [evIds]
+            );
+            memberRows = mRows || [];
+          }
+          const reg = regRows?.[0];
+          if (reg) {
+            const mailRes = await sendAcceptanceEmail({
+              registrationRef: reg.registration_ref,
+              fullName: reg.full_name,
+              googleEmail: reg.google_email,
+              phone: reg.phone,
+              participantType: reg.participant_type,
+              collegeName: reg.college_name,
+              internalRegNo: reg.internal_reg_no,
+              totalAmount: reg.total_amount,
+              utr: reg.utr_normalized,
+              events: (evRows || []).map((ev: any) => ({
+                itemTitle: ev.item_title,
+                itemType: ev.item_type,
+                feeAmount: ev.fee_amount,
+                teamName: ev.team_name,
+                teamMembers: memberRows
+                  .filter((m: any) => m.registration_event_id === ev.id)
+                  .map((m: any) => ({ name: m.member_name })),
+              })),
+            });
+            acceptanceEmailSent = Boolean(mailRes.sent);
+            attendanceCode = mailRes.attendanceCode;
+          }
+        } catch (mailErr: any) {
+          console.error('Non-fatal acceptance email error (mysql):', mailErr?.message || mailErr);
+        }
+      }
+
+      return res.status(200).json({
+        ok: true,
+        registrationRef: regRef,
+        status: action,
+        acceptanceEmailSent,
+        attendanceCode,
+      });
     } catch (err: any) {
       if (err instanceof RegistrationNotFoundError) {
         return res.status(404).json({ error: 'Registration record not found.' });

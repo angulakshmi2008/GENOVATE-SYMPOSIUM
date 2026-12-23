@@ -11,6 +11,7 @@ import {
   getPublicConfigFromSheets,
   submitRegistrationToSheets,
 } from '../_lib/sheets-store.js';
+import { sendPendingRegistrationEmail } from '../_lib/email.js';
 
 const teamMemberSchema = z.object({
   name: z.string().trim().min(2).max(120),
@@ -440,12 +441,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
     }
 
+    let pendingEmailSent = false;
+    try {
+      const mailRes = await sendPendingRegistrationEmail({
+        registrationRef,
+        fullName: data.fullName,
+        googleEmail: session.email,
+        phone: data.phone,
+        participantType: data.participantType,
+        collegeName,
+        internalRegNo,
+        totalAmount,
+        utr: utrNormalized,
+        events: items.map((item) => {
+          const sub = itemPayloadMap.get(item.id);
+          return {
+            itemTitle: item.title,
+            itemType: item.itemType,
+            feeAmount: item.appliedFee,
+            teamName: sub?.teamName || null,
+            teamMembers: (sub?.teamMembers || [])
+              .filter((m) => m.name.trim().length > 0)
+              .map((m) => ({ name: m.name.trim() })),
+          };
+        }),
+      });
+      pendingEmailSent = Boolean(mailRes.sent);
+    } catch (mailErr: any) {
+      console.error('Non-fatal pending confirmation email error:', mailErr?.message || mailErr);
+    }
+
     return res.status(201).json({
       registrationRef,
       status: 'PENDING',
       totalAmount,
       utr: utrNormalized,
       sheetsSynced,
+      pendingEmailSent,
       events: items.map((i) => ({
         itemId: i.id,
         itemTitle: i.title,

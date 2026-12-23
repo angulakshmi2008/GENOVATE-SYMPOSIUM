@@ -78,6 +78,8 @@ export interface ExistingRegistrationSummary {
   statusReason: string | null;
   reviewedAt?: string | null;
   createdAt: string;
+  attendanceCode?: string | null;
+  qrPayload?: string | null;
   events: Array<{
     item_id: string;
     item_type: string;

@@ -15,6 +15,13 @@ import { getInitializedPool, isDatabaseConfigured } from '../_lib/db.js';
 import { listEventsFromDb } from '../_lib/events.js';
 import { isGoogleSheetsConfigured } from '../_lib/sheets.js';
 import { getParticipantDataFromSheets } from '../_lib/sheets-store.js';
+import {
+  buildAttendanceQrPayload,
+  generateAttendanceCode,
+  getEmailProvider,
+  isEmailDeliveryConfigured,
+  sendOtpEmail,
+} from '../_lib/email.js';
 
 const OTP_COOKIE_NAME = 'genovate_otp_challenge';
 
@@ -89,34 +96,6 @@ function buildCookieHeader(name: string, value: string, maxAgeSeconds: number): 
   return parts.join('; ');
 }
 
-function isEmailDeliveryConfigured(): boolean {
-  return Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim().length > 10);
-}
-
-async function sendOtpViaResend(email: string, code: string): Promise<void> {
-  const apiKey = process.env.RESEND_API_KEY!.trim();
-  const from = (process.env.EMAIL_FROM || 'GENOVATE 2027 <onboarding@resend.dev>').trim();
-
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      from,
-      to: [email],
-      subject: 'Your GENOVATE 2027 Participant Login Verification Code',
-      text: `Your GENOVATE 2027 participant login code is ${code}. It expires in 10 minutes. If you did not request this, ignore this email.`,
-    }),
-  });
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Email delivery failed (${response.status}): ${errText.slice(0, 160)}`);
-  }
-}
-
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Cache-Control', 'no-store');
 
@@ -140,7 +119,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (!isEmailDeliveryConfigured()) {
         return res.status(503).json({
           error:
-            'Email OTP delivery is not configured on the server (RESEND_API_KEY missing). Please sign in using Continue with Google below.',
+            'Email OTP delivery is temporarily unavailable on the server. Please sign in using Continue with Google above.',
           code: 'EMAIL_DELIVERY_NOT_CONFIGURED',
         });
       }
@@ -170,15 +149,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       };
 
       try {
-        await sendOtpViaResend(email, otpCode);
+        await sendOtpEmail(email, otpCode);
       } catch (err: any) {
         console.error('OTP email send error:', err?.message || err);
-        return res.status(502).json({ error: 'Unable to send verification code email right now.' });
+        return res.status(502).json({
+          error: 'Unable to send verification code email right now. Please try Continue with Google or retry shortly.',
+        });
       }
 
       appendSetCookie(res, buildCookieHeader(OTP_COOKIE_NAME, signOtpChallenge(challenge), 600));
       return res.status(200).json({
         ok: true,
+        provider: getEmailProvider(),
         message: 'A 6-digit verification code has been sent to your email address.',
       });
     }
@@ -243,6 +225,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             if (regRows?.[0]?.full_name) {
               displayName = regRows[0].full_name;
             }
+          }
+        } catch {
+          // Non-fatal user profile enrichment
+        }
+      } else if (isGoogleSheetsConfigured()) {
+        try {
+          const sheetsProfile = await getParticipantDataFromSheets(email);
+          if (sheetsProfile.registrations[0]?.fullName) {
+            displayName = sheetsProfile.registrations[0].fullName;
           }
         } catch {
           // Non-fatal user profile enrichment
@@ -404,6 +395,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
+  const enrichedRegistrations = registrations.map((r) =>
+    r.status === 'APPROVED' && r.registrationRef
+      ? {
+          ...r,
+          attendanceCode: generateAttendanceCode(r.registrationRef),
+          qrPayload: buildAttendanceQrPayload(r.registrationRef),
+        }
+      : {
+          ...r,
+          attendanceCode: null,
+          qrPayload: null,
+        }
+  );
+
   return res.status(200).json({
     authenticated: true,
     user: {
@@ -413,8 +418,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       role: session.role,
       avatarUrl: session.avatarUrl || null,
     },
-    existingRegistration: registrations[0] || null,
-    registrations,
+    existingRegistration: enrichedRegistrations[0] || null,
+    registrations: enrichedRegistrations,
     databaseConnected,
     databaseError,
     emailOtpConfigured,

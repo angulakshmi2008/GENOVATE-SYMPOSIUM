@@ -246,7 +246,7 @@ export default function ParticipantLoginPage() {
 
                   {!emailOtpConfigured && (
                     <p className="text-[11px] font-mono text-[var(--color-text-dim)] leading-relaxed">
-                      Email OTP delivery requires <code>RESEND_API_KEY</code> on the server. Use <strong>Continue with Google</strong> above with your registered Google email for instant verified access.
+                      Email verification code delivery is temporarily unavailable. Use <strong>Continue with Google</strong> above with your registered Google email for instant verified access.
                     </p>
                   )}
 

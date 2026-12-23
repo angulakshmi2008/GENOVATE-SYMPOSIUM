@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { QRCodeSVG } from 'qrcode.react';
 import {
   CheckCircle2,
   Clock,
@@ -272,6 +273,31 @@ export default function ParticipantDashboard() {
                 </span>
               </div>
             </div>
+
+            {/* Attendance Pass QR & 5-Digit Code (Approved Registrations Only) */}
+            {reg.status === 'APPROVED' && reg.attendanceCode && (
+              <div className="p-6 rounded-2xl bg-[#141414] border border-[#39ff14]/30 flex flex-col sm:flex-row items-center gap-6">
+                <div className="p-3 rounded-xl bg-white shrink-0">
+                  <QRCodeSVG
+                    value={reg.qrPayload || `GENOVATE27:${reg.registrationRef}:${reg.attendanceCode}`}
+                    size={132}
+                    level="H"
+                    includeMargin={false}
+                  />
+                </div>
+                <div className="space-y-2 text-center sm:text-left font-mono text-xs">
+                  <span className="text-[10px] uppercase tracking-widest text-[#39ff14] block">
+                    Official Attendance Pass
+                  </span>
+                  <div className="text-white font-heading text-xl font-bold">
+                    5-Digit Check-In Code: <span className="font-mono tracking-[0.25em] text-[#39ff14]">{reg.attendanceCode}</span>
+                  </div>
+                  <p className="text-gray-400 font-sans text-xs leading-relaxed max-w-md">
+                    Present this QR code (also emailed to <strong className="text-white">{reg.googleEmail}</strong>) or the 5-digit code at the symposium check-in desk along with your college ID card.
+                  </p>
+                </div>
+              </div>
+            )}
 
             {/* Registered Events & Team Members */}
             <div className="space-y-3">

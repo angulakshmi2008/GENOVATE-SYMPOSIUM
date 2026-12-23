@@ -333,10 +333,72 @@ function doPost(e) {
 
     // Non-mutating reads (no heavy script lock needed, SpreadsheetApp read is consistent)
     if (mode === 'ping') {
+      var mailAuthorized = false;
+      var mailQuotaRemaining = null;
+      try {
+        mailQuotaRemaining = MailApp.getRemainingDailyQuota();
+        mailAuthorized = true;
+      } catch (mailErr) {
+        mailAuthorized = false;
+      }
       return jsonResponse({
         ok: true,
         spreadsheetName: ss.getName(),
         tabName: tabName,
+        mailAuthorized: mailAuthorized,
+        mailQuotaRemaining: mailQuotaRemaining,
+      });
+    }
+
+    if (mode === 'send_email') {
+      var toEmail = String(payload.to || '').trim();
+      var subject = String(payload.subject || '').trim();
+      if (!toEmail || !subject) {
+        return jsonResponse({ ok: false, code: 'INVALID_EMAIL', error: 'Recipient email and subject are required.' });
+      }
+      var mailOptions = {
+        to: toEmail,
+        subject: subject,
+        body: String(payload.text || ''),
+        name: 'GENOVATE 2027 Symposium',
+      };
+      if (payload.html) {
+        mailOptions.htmlBody = String(payload.html);
+      }
+      if (payload.inlineImages && payload.inlineImages.length > 0) {
+        var inlineMap = {};
+        for (var im = 0; im < payload.inlineImages.length; im++) {
+          var img = payload.inlineImages[im];
+          if (img && img.cid && img.base64Data) {
+            inlineMap[String(img.cid)] = Utilities.newBlob(
+              Utilities.base64Decode(String(img.base64Data)),
+              String(img.mimeType || 'image/png'),
+              String(img.fileName || 'image.png')
+            );
+          }
+        }
+        mailOptions.inlineImages = inlineMap;
+      }
+      if (payload.attachments && payload.attachments.length > 0) {
+        var atts = [];
+        for (var ai = 0; ai < payload.attachments.length; ai++) {
+          var att = payload.attachments[ai];
+          if (att && att.base64Data) {
+            atts.push(
+              Utilities.newBlob(
+                Utilities.base64Decode(String(att.base64Data)),
+                String(att.mimeType || 'application/octet-stream'),
+                String(att.fileName || 'attachment.png')
+              )
+            );
+          }
+        }
+        mailOptions.attachments = atts;
+      }
+      MailApp.sendEmail(mailOptions);
+      return jsonResponse({
+        ok: true,
+        remainingQuota: MailApp.getRemainingDailyQuota(),
       });
     }
 
@@ -612,6 +674,7 @@ function doPost(e) {
           registrationRef: current.registrationRef,
           status: nextStatus,
           sheetsSynced: true,
+          registration: current,
         });
       }
 

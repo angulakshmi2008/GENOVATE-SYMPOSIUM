@@ -308,6 +308,7 @@ export async function applyAdminActionInSheets(params: {
     registrationRef: string;
     status?: string;
     sheetsSynced: boolean;
+    registration?: StoredRegistrationRecord;
   }>({
     mode: 'store_admin_action',
     registrationId: params.registrationId,
@@ -315,6 +316,37 @@ export async function applyAdminActionInSheets(params: {
     reason: params.reason || null,
     adminEmail: params.adminEmail,
   });
+}
+
+export async function sendEmailViaAppsScript(params: {
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+  inlineImages?: Array<{
+    cid: string;
+    fileName: string;
+    mimeType: string;
+    base64Data: string;
+  }>;
+  attachments?: Array<{
+    fileName: string;
+    mimeType: string;
+    base64Data: string;
+  }>;
+}) {
+  return callAppsScript<{ ok: boolean; remainingQuota?: number }>(
+    {
+      mode: 'send_email',
+      to: params.to,
+      subject: params.subject,
+      text: params.text,
+      html: params.html,
+      inlineImages: params.inlineImages || [],
+      attachments: params.attachments || [],
+    },
+    20000
+  );
 }
 
 export async function getScreenshotFromSheets(registrationId: number) {
